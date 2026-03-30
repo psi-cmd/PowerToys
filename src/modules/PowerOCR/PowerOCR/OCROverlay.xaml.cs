@@ -63,6 +63,13 @@ public partial class OCROverlay : Window
     private const double ActiveHighlightBoundsPadding = 2;
     private const double InactiveHighlightBoundsPadding = 1.5;
     private const int ApproximateNoiseLengthSlack = 3;
+    private static readonly HashSet<char> OcrIgnorableEdgeCharacters =
+    [
+        '1',
+        'I',
+        'L',
+    ];
+
     private System.Drawing.Bitmap? frozenScreenBitmap;
     private int activeMatchIndex = -1;
     private bool isOcrReady;
@@ -1193,7 +1200,85 @@ public partial class OCROverlay : Window
             return rawDistance;
         }
 
-        return GetBoundedEditDistance(normalizedNoiseAwareQuery, normalizedNoiseAwareCandidate, maxDistance);
+        int noiseAwareDistance = GetBoundedEditDistance(normalizedNoiseAwareQuery, normalizedNoiseAwareCandidate, maxDistance);
+        if (noiseAwareDistance <= maxDistance)
+        {
+            return noiseAwareDistance;
+        }
+
+        string normalizedConfusionAwareQuery = NormalizeOcrConfusionsForApproximateComparison(normalizedNoiseAwareQuery);
+        string normalizedConfusionAwareCandidate = NormalizeOcrConfusionsForApproximateComparison(normalizedNoiseAwareCandidate);
+        if (!string.IsNullOrEmpty(normalizedConfusionAwareQuery)
+            && !string.IsNullOrEmpty(normalizedConfusionAwareCandidate)
+            && Math.Abs(normalizedConfusionAwareCandidate.Length - normalizedConfusionAwareQuery.Length) <= maxDistance)
+        {
+            int confusionAwareDistance = GetBoundedEditDistance(normalizedConfusionAwareQuery, normalizedConfusionAwareCandidate, maxDistance);
+            if (confusionAwareDistance <= maxDistance)
+            {
+                return confusionAwareDistance;
+            }
+
+            string trimmedConfusionAwareQuery = TrimIgnorableOcrEdgeCharacters(normalizedConfusionAwareQuery);
+            string trimmedConfusionAwareCandidate = TrimIgnorableOcrEdgeCharacters(normalizedConfusionAwareCandidate);
+            if (!string.IsNullOrEmpty(trimmedConfusionAwareQuery)
+                && !string.IsNullOrEmpty(trimmedConfusionAwareCandidate)
+                && Math.Abs(trimmedConfusionAwareCandidate.Length - trimmedConfusionAwareQuery.Length) <= maxDistance)
+            {
+                return GetBoundedEditDistance(trimmedConfusionAwareQuery, trimmedConfusionAwareCandidate, maxDistance);
+            }
+        }
+
+        return noiseAwareDistance;
+    }
+
+    private static string NormalizeOcrConfusionsForApproximateComparison(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder builder = new(input.Length);
+        foreach (char character in input)
+        {
+            builder.Append(character switch
+            {
+                'I' or 'L' or '1' => '1',
+                'O' or '0' or 'Q' => '0',
+                'S' or '5' => '5',
+                'B' or '8' => '8',
+                'Z' or '2' => '2',
+                _ => character,
+            });
+        }
+
+        return builder.ToString()
+            .Replace("RN", "M", StringComparison.Ordinal)
+            .Replace("VV", "W", StringComparison.Ordinal)
+            .Replace("CL", "D", StringComparison.Ordinal);
+    }
+
+    private static string TrimIgnorableOcrEdgeCharacters(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return string.Empty;
+        }
+
+        int start = 0;
+        int end = input.Length - 1;
+
+        while (start <= end && OcrIgnorableEdgeCharacters.Contains(input[start]))
+        {
+            start++;
+        }
+
+        while (end >= start && OcrIgnorableEdgeCharacters.Contains(input[end]))
+        {
+            end--;
+        }
+
+        return start > end ? string.Empty : input.Substring(start, end - start + 1);
     }
 
     private bool CopyTextAndClose(string text)
