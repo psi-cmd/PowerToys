@@ -62,6 +62,8 @@ public partial class OCROverlay : Window
     private const double HighlightCornerRadius = 3;
     private const double ActiveHighlightBoundsPadding = 2;
     private const double InactiveHighlightBoundsPadding = 1.5;
+    private const double DefaultTopToolbarOpacity = 1.0;
+    private const double OccludingTopToolbarOpacity = 0.82;
     private const int ApproximateNoiseLengthSlack = 3;
     private static readonly HashSet<char> OcrIgnorableEdgeCharacters =
     [
@@ -803,6 +805,8 @@ public partial class OCROverlay : Window
             Canvas.SetLeft(matchBorder, renderBounds.X);
             Canvas.SetTop(matchBorder, renderBounds.Y);
         }
+
+        UpdateTopToolbarOpacity();
     }
 
     private Rect GetHighlightRenderBounds(Rect bounds, bool isActiveMatch)
@@ -1229,6 +1233,24 @@ public partial class OCROverlay : Window
         }
 
         return noiseAwareDistance;
+    }
+
+    private void UpdateTopToolbarOpacity()
+    {
+        if (!isSearchHost
+            || TopButtonsStackPanel.Visibility != Visibility.Visible
+            || TopButtonsStackPanel.ActualWidth <= 0
+            || TopButtonsStackPanel.ActualHeight <= 0)
+        {
+            TopButtonsStackPanel.Opacity = DefaultTopToolbarOpacity;
+            return;
+        }
+
+        Rect toolbarBounds = TopButtonsStackPanel.TransformToAncestor(this)
+            .TransformBounds(new Rect(0, 0, TopButtonsStackPanel.ActualWidth, TopButtonsStackPanel.ActualHeight));
+
+        bool isOccludingAnyMatch = searchMatches.Any(match => toolbarBounds.IntersectsWith(match.Bounds));
+        TopButtonsStackPanel.Opacity = isOccludingAnyMatch ? OccludingTopToolbarOpacity : DefaultTopToolbarOpacity;
     }
 
     private static string NormalizeOcrConfusionsForApproximateComparison(string input)
