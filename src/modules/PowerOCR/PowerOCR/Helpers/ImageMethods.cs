@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation
+// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -20,15 +20,24 @@ using System.Windows.Media.Imaging;
 using PowerOCR.Helpers;
 using PowerOCR.Models;
 using Windows.Globalization;
-using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
-
-using BitmapDecoder = Windows.Graphics.Imaging.BitmapDecoder;
 
 namespace PowerOCR;
 
 internal sealed class ImageMethods
 {
+    private const int ClickCaptureHalfWidth = 320;
+    private const int ClickCaptureHalfHeight = 120;
+
+    internal static Bitmap CaptureScreenBitmap(Rectangle screenRectangle)
+    {
+        Bitmap bmp = new(screenRectangle.Width, screenRectangle.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using Graphics g = Graphics.FromImage(bmp);
+
+        g.CopyFromScreen(screenRectangle.Left, screenRectangle.Top, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
+        return bmp;
+    }
+
     internal static Bitmap PadImage(Bitmap image, int minW = 64, int minH = 64)
     {
         if (image.Height >= minH && image.Width >= minW)
@@ -39,7 +48,6 @@ internal sealed class ImageMethods
         int width = Math.Max(image.Width + 16, minW + 16);
         int height = Math.Max(image.Height + 16, minH + 16);
 
-        // Create a compatible bitmap
         Bitmap destination = new(width, height, image.PixelFormat);
         using Graphics gd = Graphics.FromImage(destination);
 
@@ -49,36 +57,37 @@ internal sealed class ImageMethods
         return destination;
     }
 
-    internal static ImageSource GetWindowBoundsImage(OCROverlay passedWindow)
-    {
-        Rectangle screenRectangle = passedWindow.GetScreenRectangle();
-        using Bitmap bmp = new(screenRectangle.Width, screenRectangle.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using Graphics g = Graphics.FromImage(bmp);
-
-        g.CopyFromScreen(screenRectangle.Left, screenRectangle.Top, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
-        return BitmapToImageSource(bmp);
-    }
-
     internal static Bitmap GetRegionAsBitmap(OCROverlay passedWindow, Rectangle selectedRegion)
     {
-        Bitmap bmp = new(
-            selectedRegion.Width,
-            selectedRegion.Height,
-            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-
-        using Graphics g = Graphics.FromImage(bmp);
         Rectangle screenRectangle = passedWindow.GetScreenRectangle();
+        using Bitmap sourceBitmap = CaptureScreenBitmap(screenRectangle);
+        return GetRegionAsBitmap(sourceBitmap, selectedRegion);
+    }
 
-        g.CopyFromScreen(
-            screenRectangle.Left + selectedRegion.Left,
-            screenRectangle.Top + selectedRegion.Top,
-            0,
-            0,
-            bmp.Size,
-            CopyPixelOperation.SourceCopy);
+    internal static Bitmap GetRegionAsBitmap(Bitmap sourceBitmap, Rectangle selectedRegion, bool padResult = true)
+    {
+        Rectangle safeRegion = Rectangle.Intersect(new Rectangle(System.Drawing.Point.Empty, sourceBitmap.Size), selectedRegion);
+        if (safeRegion.Width <= 0 || safeRegion.Height <= 0)
+        {
+            safeRegion = new Rectangle(0, 0, 1, 1);
+        }
 
-        bmp = PadImage(bmp);
-        return bmp;
+        Bitmap bmp = new(safeRegion.Width, safeRegion.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using Graphics g = Graphics.FromImage(bmp);
+        g.DrawImage(sourceBitmap, new Rectangle(0, 0, safeRegion.Width, safeRegion.Height), safeRegion, GraphicsUnit.Pixel);
+
+        if (!padResult)
+        {
+            return bmp;
+        }
+
+        Bitmap paddedBitmap = PadImage(bmp);
+        if (!ReferenceEquals(paddedBitmap, bmp))
+        {
+            bmp.Dispose();
+        }
+
+        return paddedBitmap;
     }
 
     internal static async Task<string> GetRegionsText(OCROverlay? passedWindow, Rectangle selectedRegion, Language? preferredLanguage)
@@ -88,7 +97,15 @@ internal sealed class ImageMethods
             return string.Empty;
         }
 
-        Bitmap bmp = GetRegionAsBitmap(passedWindow, selectedRegion);
+        using Bitmap bmp = GetRegionAsBitmap(passedWindow, selectedRegion);
+        string? resultText = await ExtractText(bmp, preferredLanguage);
+
+        return resultText != null ? resultText.Trim() : string.Empty;
+    }
+
+    internal static async Task<string> GetRegionsText(Bitmap sourceBitmap, Rectangle selectedRegion, Language? preferredLanguage)
+    {
+        using Bitmap bmp = GetRegionAsBitmap(sourceBitmap, selectedRegion);
         string? resultText = await ExtractText(bmp, preferredLanguage);
 
         return resultText != null ? resultText.Trim() : string.Empty;
@@ -97,16 +114,31 @@ internal sealed class ImageMethods
     internal static async Task<string> GetClickedWord(OCROverlay passedWindow, System.Windows.Point clickedPoint, Language? preferredLanguage)
     {
         Rectangle screenRectangle = passedWindow.GetScreenRectangle();
-        Bitmap bmp = new((int)screenRectangle.Width, (int)passedWindow.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        Graphics g = Graphics.FromImage(bmp);
+        using Bitmap sourceBitmap = CaptureScreenBitmap(screenRectangle);
+        return await GetClickedWord(sourceBitmap, clickedPoint, preferredLanguage);
+    }
 
-        System.Windows.Point absPosPoint = passedWindow.GetAbsolutePosition();
+    internal static async Task<string> GetClickedWord(Bitmap sourceBitmap, System.Windows.Point clickedPoint, Language? preferredLanguage)
+    {
+        Rectangle clickRegion = new(
+            Math.Max(0, (int)clickedPoint.X - ClickCaptureHalfWidth),
+            Math.Max(0, (int)clickedPoint.Y - ClickCaptureHalfHeight),
+            Math.Min(sourceBitmap.Width, ClickCaptureHalfWidth * 2),
+            Math.Min(sourceBitmap.Height, ClickCaptureHalfHeight * 2));
 
-        g.CopyFromScreen((int)absPosPoint.X, (int)absPosPoint.Y, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
+        if (clickRegion.Right > sourceBitmap.Width)
+        {
+            clickRegion.X = Math.Max(0, sourceBitmap.Width - clickRegion.Width);
+        }
 
-        System.Windows.Point adjustedPoint = new(clickedPoint.X, clickedPoint.Y);
+        if (clickRegion.Bottom > sourceBitmap.Height)
+        {
+            clickRegion.Y = Math.Max(0, sourceBitmap.Height - clickRegion.Height);
+        }
 
-        string resultText = await ExtractText(bmp, preferredLanguage, adjustedPoint);
+        using Bitmap croppedBitmap = GetRegionAsBitmap(sourceBitmap, clickRegion, false);
+        System.Windows.Point adjustedPoint = new(clickedPoint.X - clickRegion.Left, clickedPoint.Y - clickRegion.Top);
+        string resultText = await ExtractText(croppedBitmap, preferredLanguage, adjustedPoint);
         return resultText.Trim();
     }
 
@@ -124,76 +156,17 @@ internal sealed class ImageMethods
         CultureInfo culture = lang.GetEquivalentCulture();
 
         bool isSpaceJoiningLang = LanguageHelper.IsLanguageSpaceJoining(selectedLanguage);
-
-        bool scaleBMP = true;
-
-        if (singlePoint != null
-            || bmp.Width * 1.5 > OcrEngine.MaxImageDimension)
-        {
-            scaleBMP = false;
-        }
-
-        using Bitmap scaledBitmap = scaleBMP ? ScaleBitmapUniform(bmp, 1.5) : ScaleBitmapUniform(bmp, 1.0);
-        StringBuilder text = new();
-
-        await using MemoryStream memoryStream = new();
-        using WrappingStream wrappingStream = new(memoryStream);
-
-        scaledBitmap.Save(wrappingStream, ImageFormat.Bmp);
-        wrappingStream.Position = 0;
-        BitmapDecoder bmpDecoder = await BitmapDecoder.CreateAsync(wrappingStream.AsRandomAccessStream());
-        SoftwareBitmap softwareBmp = await bmpDecoder.GetSoftwareBitmapAsync();
-
-        OcrEngine ocrEngine = OcrEngine.TryCreateFromLanguage(selectedLanguage);
-        OcrResult ocrResult = await ocrEngine.RecognizeAsync(softwareBmp);
-
-        await memoryStream.DisposeAsync();
-        await wrappingStream.DisposeAsync();
-        GC.Collect();
-
-        if (singlePoint == null)
-        {
-            foreach (OcrLine ocrLine in ocrResult.Lines)
-            {
-                ocrLine.GetTextFromOcrLine(isSpaceJoiningLang, text);
-            }
-        }
-        else
-        {
-            Windows.Foundation.Point fPoint = new(singlePoint.Value.X, singlePoint.Value.Y);
-            foreach (OcrLine ocrLine in ocrResult.Lines)
-            {
-                foreach (OcrWord ocrWord in ocrLine.Words)
-                {
-                    if (ocrWord.BoundingRect.Contains(fPoint))
-                    {
-                        _ = text.Append(ocrWord.Text);
-                    }
-                }
-            }
-        }
+        double scaleFactor = singlePoint is null ? GetPreferredOcrScale(bmp, 1.5) : 1.0;
+        using Bitmap scaledBitmap = Math.Abs(scaleFactor - 1.0) > double.Epsilon ? ScaleBitmapUniform(bmp, scaleFactor) : new Bitmap(bmp);
+        OcrResult ocrResult = await OcrExtensions.GetOcrResultFromImageAsync(scaledBitmap, selectedLanguage);
+        string extractedText = ExtractTextFromOcrResult(ocrResult, isSpaceJoiningLang, singlePoint, scaleFactor);
 
         if (culture.TextInfo.IsRightToLeft)
         {
-            string[] textListLines = text.ToString().Split(Separator);
-
-            _ = text.Clear();
-            foreach (string textLine in textListLines)
-            {
-                List<string> wordArray = textLine.Split().ToList();
-                wordArray.Reverse();
-                _ = text.Append(string.Join(' ', wordArray));
-
-                if (textLine.Length > 0)
-                {
-                    _ = text.Append('\n');
-                }
-            }
-
-            return text.ToString();
+            return ConvertToRightToLeftDisplayOrder(extractedText);
         }
 
-        return text.ToString();
+        return extractedText;
     }
 
     public static Bitmap ScaleBitmapUniform(Bitmap passedBitmap, double scale)
@@ -263,7 +236,6 @@ internal sealed class ImageMethods
 
     public static Language? GetOCRLanguage()
     {
-        // use currently selected Language
         string inputLang = InputLanguageManager.Current.CurrentInputLanguage.Name;
 
         Language? selectedLanguage = new(inputLang);
@@ -289,5 +261,71 @@ internal sealed class ImageMethods
         }
 
         return selectedLanguage;
+    }
+
+    internal static double GetPreferredOcrScale(Bitmap bitmap, double preferredScaleFactor)
+    {
+        int maxDimension = (int)OcrEngine.MaxImageDimension;
+        double maxScaleFactor = Math.Min((double)maxDimension / bitmap.Width, (double)maxDimension / bitmap.Height);
+        double scaleFactor = Math.Min(preferredScaleFactor, maxScaleFactor);
+        if (double.IsNaN(scaleFactor) || double.IsInfinity(scaleFactor) || scaleFactor <= 0)
+        {
+            return 1.0;
+        }
+
+        return scaleFactor;
+    }
+
+    private static string ExtractTextFromOcrResult(OcrResult ocrResult, bool isSpaceJoiningLang, System.Windows.Point? singlePoint, double scaleFactor)
+    {
+        StringBuilder text = new();
+
+        if (singlePoint == null)
+        {
+            foreach (OcrLine ocrLine in ocrResult.Lines)
+            {
+                ocrLine.GetTextFromOcrLine(isSpaceJoiningLang, text);
+            }
+        }
+        else
+        {
+            Windows.Foundation.Point scaledPoint = new(singlePoint.Value.X * scaleFactor, singlePoint.Value.Y * scaleFactor);
+            foreach (OcrLine ocrLine in ocrResult.Lines)
+            {
+                foreach (OcrWord ocrWord in ocrLine.Words)
+                {
+                    if (ocrWord.BoundingRect.Contains(scaledPoint))
+                    {
+                        _ = text.Append(ocrWord.Text);
+                    }
+                }
+            }
+        }
+
+        return text.ToString();
+    }
+
+    private static string ConvertToRightToLeftDisplayOrder(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        string[] textListLines = text.Split(Separator);
+        StringBuilder reorderedText = new();
+        foreach (string textLine in textListLines)
+        {
+            List<string> wordArray = textLine.Split().ToList();
+            wordArray.Reverse();
+            _ = reorderedText.Append(string.Join(' ', wordArray));
+
+            if (textLine.Length > 0)
+            {
+                _ = reorderedText.Append('\n');
+            }
+        }
+
+        return reorderedText.ToString();
     }
 }

@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation
+// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -7,6 +7,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -18,10 +20,13 @@ using Common.UI;
 using ManagedCommon;
 using Microsoft.PowerToys.Telemetry;
 using PowerOCR.Helpers;
+using PowerOCR.Models;
 using PowerOCR.Settings;
 using PowerOCR.Utilities;
 using Windows.Globalization;
 using Windows.Media.Ocr;
+
+using SharedOcrLanguageHelper = Microsoft.PowerToys.Settings.UI.Library.Helpers.OcrLanguageHelper;
 
 namespace PowerOCR;
 
@@ -30,10 +35,17 @@ namespace PowerOCR;
 /// </summary>
 public partial class OCROverlay : Window
 {
+    private const string SearchDefaultCounterText = "-/-";
+    private readonly bool isSearchHost;
+    private readonly Border selectBorder = new();
+    private readonly UserSettings userSettings = new(new ThrottledActionInvoker());
+    private readonly System.Drawing.Rectangle screenRectangle;
+    private readonly DpiScale dpiScale;
+    private readonly List<ScreenTextLine> searchableLines = new();
+    private readonly List<ScreenTextMatch> searchMatches = new();
     private bool isShiftDown;
     private Point clickedPoint;
     private Point shiftPoint;
-    private Border selectBorder = new();
     private Language? selectedLanguage;
 
     private bool IsSelecting { get; set; }
@@ -45,15 +57,23 @@ public partial class OCROverlay : Window
     private double yShiftDelta;
     private bool isComboBoxReady;
     private const double ActiveOpacity = 0.4;
-    private readonly UserSettings userSettings = new(new ThrottledActionInvoker());
-    private System.Drawing.Rectangle screenRectangle;
-    private DpiScale dpiScale;
+    private const double ActiveHighlightBorderThickness = 1.25;
+    private const double InactiveHighlightBorderThickness = 1;
+    private const double HighlightCornerRadius = 3;
+    private const double ActiveHighlightBoundsPadding = 2;
+    private const double InactiveHighlightBoundsPadding = 1.5;
+    private const int ApproximateNoiseLengthSlack = 3;
+    private System.Drawing.Bitmap? frozenScreenBitmap;
+    private int activeMatchIndex = -1;
+    private bool isOcrReady;
+    private int searchAnalysisVersion;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool MoveWindow(IntPtr hWnd, int x, int y, int nWidth, int nHeight, bool bRepaint);
 
-    public OCROverlay(System.Drawing.Rectangle screenRectangleParam, DpiScale dpiScaleParam)
+    public OCROverlay(System.Drawing.Rectangle screenRectangleParam, DpiScale dpiScaleParam, bool isSearchHostParam)
     {
+        isSearchHost = isSearchHostParam;
         screenRectangle = screenRectangleParam;
         dpiScale = dpiScaleParam;
 
@@ -67,29 +87,33 @@ public partial class OCROverlay : Window
         Wpf.Ui.Appearance.SystemThemeWatcher.Watch(this, Wpf.Ui.Controls.WindowBackdropType.None);
 
         PopulateLanguageMenu();
+
+        PreviousMatchButton.IsEnabled = false;
+        NextMatchButton.IsEnabled = false;
+
+        if (isSearchHost)
+        {
+            SearchPanel.Visibility = Visibility.Visible;
+            SearchStatusTextBlock.Text = SearchDefaultCounterText;
+            UpdateSearchPlaceholder();
+        }
     }
 
     private void PopulateLanguageMenu()
     {
-        string? selectedLanguageName = userSettings.PreferredLanguage.Value;
-
-        // build context menu
-        if (string.IsNullOrEmpty(selectedLanguageName))
-        {
-            selectedLanguage = ImageMethods.GetOCRLanguage();
-            selectedLanguageName = selectedLanguage?.NativeName;
-        }
-
         List<Language> possibleOcrLanguages = OcrEngine.AvailableRecognizerLanguages.ToList();
+        selectedLanguage = SharedOcrLanguageHelper.ResolvePreferredLanguage(userSettings.PreferredLanguage.Value, possibleOcrLanguages)
+            ?? ImageMethods.GetOCRLanguage()
+            ?? possibleOcrLanguages.FirstOrDefault();
 
         int count = 0;
 
         foreach (Language language in possibleOcrLanguages)
         {
             MenuItem menuItem = new() { Header = EnsureStartUpper(language.NativeName), Tag = language, IsCheckable = true };
-            menuItem.IsChecked = language.NativeName.Equals(selectedLanguageName, StringComparison.OrdinalIgnoreCase);
+            menuItem.IsChecked = language.LanguageTag.Equals(selectedLanguage?.LanguageTag, StringComparison.OrdinalIgnoreCase);
             LanguagesComboBox.Items.Add(new ComboBoxItem { Content = EnsureStartUpper(language.NativeName), Tag = language });
-            if (language.NativeName.Equals(selectedLanguageName, StringComparison.OrdinalIgnoreCase))
+            if (language.LanguageTag.Equals(selectedLanguage?.LanguageTag, StringComparison.OrdinalIgnoreCase))
             {
                 selectedLanguage = language;
                 LanguagesComboBox.SelectedIndex = count;
@@ -115,35 +139,51 @@ public partial class OCROverlay : Window
         }
 
         selectedLanguage = menuItem.Tag as Language;
-        LanguagesComboBox.SelectedItem = selectedLanguage;
+
+        for (int i = 0; i < LanguagesComboBox.Items.Count; i++)
+        {
+            if ((LanguagesComboBox.Items[i] as ComboBoxItem)?.Tag as Language == selectedLanguage)
+            {
+                LanguagesComboBox.SelectedIndex = i;
+                break;
+            }
+        }
     }
 
-    private void Window_Loaded(object sender, RoutedEventArgs e)
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         FullWindow.Rect = new Rect(0, 0, Width, Height);
         KeyDown += MainWindow_KeyDown;
         KeyUp += MainWindow_KeyUp;
 
-        BackgroundImage.Source = ImageMethods.GetWindowBoundsImage(this);
+        frozenScreenBitmap = ImageMethods.CaptureScreenBitmap(screenRectangle);
+        BackgroundImage.Source = ImageMethods.BitmapToImageSource(frozenScreenBitmap);
         BackgroundBrush.Opacity = ActiveOpacity;
 
         TopButtonsStackPanel.Visibility = Visibility.Visible;
 
-#if DEBUG
-        Topmost = false;
-#endif
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
 
-        // The first move puts it on the correct monitor, which triggers WM_DPICHANGED
-        // The +1/-1 coerces WPF to update Window.Top/Left/Width/Height in the second move
         MoveWindow(hwnd, (int)(screenRectangle.Left + 1), (int)screenRectangle.Top, (int)(screenRectangle.Width - 1), (int)screenRectangle.Height, false);
         MoveWindow(hwnd, (int)screenRectangle.Left, (int)screenRectangle.Top, (int)screenRectangle.Width, (int)screenRectangle.Height, true);
+
+        if (isSearchHost)
+        {
+            _ = Dispatcher.BeginInvoke(FocusSearchBox);
+        }
+
+        await StartSearchAnalysisAsync();
     }
 
     private void Window_Unloaded(object sender, RoutedEventArgs e)
     {
+        ScreenFindCoordinator.UnregisterOverlay(this);
+
         BackgroundImage.Source = null;
         BackgroundImage.UpdateLayout();
+        SearchHighlightsCanvas.Children.Clear();
+        frozenScreenBitmap?.Dispose();
+        frozenScreenBitmap = null;
 
         KeyDown -= MainWindow_KeyDown;
         KeyUp -= MainWindow_KeyUp;
@@ -172,6 +212,24 @@ public partial class OCROverlay : Window
 
     private void MainWindow_KeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.F && System.Windows.Input.Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            ScreenFindCoordinator.FocusSearchHost();
+            e.Handled = true;
+            return;
+        }
+
+        if (HandleSearchCommand(e))
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (SearchTextBox.IsKeyboardFocusWithin)
+        {
+            return;
+        }
+
         WindowUtilities.OcrOverlayKeyDown(e.Key);
     }
 
@@ -303,23 +361,29 @@ public partial class OCROverlay : Window
         {
             BackgroundBrush.Opacity = 0;
             Logger.LogInfo($"Getting clicked word, {selectedLanguage?.LanguageTag}");
-            grabbedText = await ImageMethods.GetClickedWord(this, new Point(xDimScaled, yDimScaled), selectedLanguage);
+            grabbedText = frozenScreenBitmap is not null
+                ? await ImageMethods.GetClickedWord(frozenScreenBitmap, new Point(xDimScaled, yDimScaled), selectedLanguage)
+                : await ImageMethods.GetClickedWord(this, new Point(xDimScaled, yDimScaled), selectedLanguage);
         }
         else
         {
             if (TableMenuItem.IsChecked)
             {
                 Logger.LogInfo($"Getting region as table, {selectedLanguage?.LanguageTag}");
-                grabbedText = await OcrExtensions.GetRegionsTextAsTableAsync(this, regionScaled, selectedLanguage);
+                grabbedText = frozenScreenBitmap is not null
+                    ? await OcrExtensions.GetRegionsTextAsTableAsync(frozenScreenBitmap, regionScaled, selectedLanguage, dpiScale)
+                    : await OcrExtensions.GetRegionsTextAsTableAsync(this, regionScaled, selectedLanguage);
             }
             else
             {
                 Logger.LogInfo($"Standard region capture, {selectedLanguage?.LanguageTag}");
-                grabbedText = await ImageMethods.GetRegionsText(this, regionScaled, selectedLanguage);
+                grabbedText = frozenScreenBitmap is not null
+                    ? await ImageMethods.GetRegionsText(frozenScreenBitmap, regionScaled, selectedLanguage)
+                    : await ImageMethods.GetRegionsText(this, regionScaled, selectedLanguage);
 
                 if (SingleLineMenuItem.IsChecked)
                 {
-                    Logger.LogInfo($"Making grabbed text single line");
+                    Logger.LogInfo("Making grabbed text single line");
                     grabbedText = grabbedText.MakeStringSingleLine();
                 }
             }
@@ -331,17 +395,10 @@ public partial class OCROverlay : Window
             return;
         }
 
-        try
+        if (!CopyTextAndClose(grabbedText))
         {
-            Clipboard.SetText(grabbedText);
+            BackgroundBrush.Opacity = ActiveOpacity;
         }
-        catch (Exception ex)
-        {
-            Logger.LogError($"Clipboard.SetText exception: {ex}");
-        }
-
-        WindowUtilities.CloseAllOCROverlays();
-        PowerToysTelemetry.Log.WriteEvent(new PowerOCR.Telemetry.PowerOCRCaptureEvent());
     }
 
     private void CancelMenuItem_Click(object sender, RoutedEventArgs e)
@@ -357,7 +414,6 @@ public partial class OCROverlay : Window
             return;
         }
 
-        // TODO: Set the preferred language based upon what was chosen here
         int selection = languageComboBox.SelectedIndex;
         selectedLanguage = (languageComboBox.SelectedItem as ComboBoxItem)?.Tag as Language;
 
@@ -366,9 +422,8 @@ public partial class OCROverlay : Window
             return;
         }
 
-        Logger.LogError($"Changed language to {selectedLanguage?.LanguageTag}");
+        Logger.LogInfo($"Changed language to {selectedLanguage?.LanguageTag}");
 
-        // Set the language in the context menu
         foreach (var item in CanvasContextMenu.Items)
         {
             if (item is MenuItem menuItemLoop)
@@ -409,6 +464,8 @@ public partial class OCROverlay : Window
             default:
                 break;
         }
+
+        _ = StartSearchAnalysisAsync();
     }
 
     private void SingleLineMenuItem_Click(object sender, RoutedEventArgs e)
@@ -427,6 +484,35 @@ public partial class OCROverlay : Window
     {
         WindowUtilities.CloseAllOCROverlays();
         SettingsDeepLink.OpenSettings(SettingsDeepLink.SettingsWindow.PowerOCR);
+    }
+
+    private void SearchTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!isSearchHost)
+        {
+            return;
+        }
+
+        UpdateSearchPlaceholder();
+        ScreenFindCoordinator.NotifyQueryChanged(SearchTextBox.Text);
+    }
+
+    private void SearchTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (HandleSearchCommand(e))
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void PreviousMatchButton_Click(object sender, RoutedEventArgs e)
+    {
+        ScreenFindCoordinator.NavigateMatches(-1);
+    }
+
+    private void NextMatchButton_Click(object sender, RoutedEventArgs e)
+    {
+        ScreenFindCoordinator.NavigateMatches(1);
     }
 
     private static bool CheckIfCheckingOrUnchecking(object? sender)
@@ -448,10 +534,6 @@ public partial class OCROverlay : Window
     {
         switch (key)
         {
-            // This case is handled in the WindowUtilities.OcrOverlayKeyDown
-            // case Key.Escape:
-            //     WindowUtilities.CloseAllFullscreenGrabs();
-            //     break;
             case Key.S:
                 if (isActive is null)
                 {
@@ -462,7 +544,6 @@ public partial class OCROverlay : Window
                     SingleLineMenuItem.IsChecked = isActive.Value;
                 }
 
-                // Possibly save this in settings later and remember this preference
                 break;
             case Key.T:
                 if (isActive is null)
@@ -484,7 +565,7 @@ public partial class OCROverlay : Window
             case Key.D7:
             case Key.D8:
             case Key.D9:
-                int numberPressed = (int)key - 34; // D1 casts to 35, D2 to 36, etc.
+                int numberPressed = (int)key - 34;
                 int numberOfLanguages = LanguagesComboBox.Items.Count;
 
                 if (numberPressed <= numberOfLanguages
@@ -504,6 +585,637 @@ public partial class OCROverlay : Window
     public System.Drawing.Rectangle GetScreenRectangle()
     {
         return screenRectangle;
+    }
+
+    internal bool IsSearchHostOverlay => isSearchHost;
+
+    internal int MatchCount => searchMatches.Count;
+
+    internal void FocusSearchBox()
+    {
+        if (!isSearchHost)
+        {
+            return;
+        }
+
+        _ = SearchTextBox.Focus();
+        SearchTextBox.CaretIndex = SearchTextBox.Text.Length;
+    }
+
+    internal int RefreshSearchMatches(string query, bool includeApproximateCandidates)
+    {
+        searchMatches.Clear();
+        activeMatchIndex = -1;
+
+        if (!isOcrReady || string.IsNullOrWhiteSpace(query))
+        {
+            DrawSearchHighlights();
+            return 0;
+        }
+
+        searchMatches.AddRange(
+            searchableLines.SelectMany(line => GetSearchMatches(line, query, includeApproximateCandidates)));
+
+        DrawSearchHighlights();
+        return searchMatches.Count;
+    }
+
+    internal void SetActiveMatchIndex(int localIndex)
+    {
+        activeMatchIndex = localIndex >= 0 && localIndex < searchMatches.Count ? localIndex : -1;
+        DrawSearchHighlights();
+    }
+
+    internal void UpdateSearchSummary(string query, int totalMatches, int activeMatchDisplayIndex)
+    {
+        if (!isSearchHost)
+        {
+            return;
+        }
+
+        SearchStatusTextBlock.Text = GetSearchCounterText(query, totalMatches, activeMatchDisplayIndex);
+        UpdateSearchPlaceholder();
+
+        bool hasMultipleMatches = totalMatches > 1;
+        PreviousMatchButton.IsEnabled = hasMultipleMatches;
+        NextMatchButton.IsEnabled = hasMultipleMatches;
+    }
+
+    private string GetSearchCounterText(string query, int totalMatches, int activeMatchDisplayIndex)
+    {
+        if (!isOcrReady || string.IsNullOrWhiteSpace(query))
+        {
+            return SearchDefaultCounterText;
+        }
+
+        if (totalMatches <= 0)
+        {
+            return string.Format(CultureInfo.CurrentCulture, "{0}/{1}", 0, 0);
+        }
+
+        return string.Format(
+            CultureInfo.CurrentCulture,
+            "{0}/{1}",
+            Math.Max(activeMatchDisplayIndex, 1),
+            totalMatches);
+    }
+
+    private void UpdateSearchPlaceholder()
+    {
+        if (!isSearchHost)
+        {
+            return;
+        }
+
+        bool showPlaceholder = string.IsNullOrEmpty(SearchTextBox.Text);
+        SearchPlaceholderTextBlock.Visibility = showPlaceholder ? Visibility.Visible : Visibility.Collapsed;
+
+        if (showPlaceholder)
+        {
+            SearchPlaceholderTextBlock.Text = isOcrReady
+                ? Properties.Resources.SearchReady
+                : Properties.Resources.SearchScanning;
+        }
+    }
+
+    internal bool TryCopyActiveSearchMatch()
+    {
+        if (activeMatchIndex < 0 || activeMatchIndex >= searchMatches.Count)
+        {
+            return false;
+        }
+
+        return CopyTextAndClose(searchMatches[activeMatchIndex].Text);
+    }
+
+    private async Task StartSearchAnalysisAsync()
+    {
+        if (selectedLanguage is null || frozenScreenBitmap is null)
+        {
+            searchableLines.Clear();
+            searchMatches.Clear();
+            isOcrReady = false;
+            DrawSearchHighlights();
+            ScreenFindCoordinator.NotifySearchDataReady();
+            return;
+        }
+
+        int analysisVersion = ++searchAnalysisVersion;
+        searchableLines.Clear();
+        searchMatches.Clear();
+        activeMatchIndex = -1;
+        isOcrReady = false;
+        DrawSearchHighlights();
+        UpdateSearchSummary(SearchTextBox.Text, 0, 0);
+
+        try
+        {
+            using System.Drawing.Bitmap searchBitmap = new(frozenScreenBitmap);
+            List<ScreenTextLine> lines = await OcrExtensions.GetSearchableLinesAsync(
+                searchBitmap,
+                selectedLanguage,
+                dpiScale);
+            if (analysisVersion != searchAnalysisVersion)
+            {
+                return;
+            }
+
+            searchableLines.AddRange(lines);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError($"Failed to analyze frozen screen for search: {ex}");
+        }
+        finally
+        {
+            if (analysisVersion == searchAnalysisVersion)
+            {
+                isOcrReady = true;
+                ScreenFindCoordinator.NotifySearchDataReady();
+            }
+        }
+    }
+
+    private bool HandleSearchCommand(KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            WindowUtilities.OcrOverlayKeyDown(Key.Escape);
+            return true;
+        }
+
+        if (e.Key == Key.Enter || e.Key == Key.F3)
+        {
+            ScreenFindCoordinator.NavigateMatches((System.Windows.Input.Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift ? -1 : 1);
+            return true;
+        }
+
+        if (e.Key == Key.C && System.Windows.Input.Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            return ScreenFindCoordinator.CopyActiveMatch();
+        }
+
+        return false;
+    }
+
+    private void DrawSearchHighlights()
+    {
+        SearchHighlightsCanvas.Children.Clear();
+
+        for (int i = 0; i < searchMatches.Count; i++)
+        {
+            ScreenTextMatch match = searchMatches[i];
+            bool isActiveMatch = i == activeMatchIndex;
+            bool isApproximateMatch = match.Distance > 0;
+            Rect renderBounds = GetHighlightRenderBounds(match.Bounds, isActiveMatch);
+
+            Color activeBorderColor = isApproximateMatch ? Color.FromRgb(37, 99, 235) : Color.FromRgb(255, 140, 0);
+            Color inactiveBorderColor = isApproximateMatch ? Color.FromRgb(96, 165, 250) : Color.FromRgb(255, 214, 10);
+            Color activeBackgroundColor = isApproximateMatch ? Color.FromArgb(96, 37, 99, 235) : Color.FromArgb(92, 255, 140, 0);
+            Color inactiveBackgroundColor = isApproximateMatch ? Color.FromArgb(56, 96, 165, 250) : Color.FromArgb(52, 255, 214, 10);
+
+            Border matchBorder = new()
+            {
+                Width = Math.Max(0, renderBounds.Width),
+                Height = Math.Max(0, renderBounds.Height),
+                BorderThickness = new Thickness(isActiveMatch ? ActiveHighlightBorderThickness : InactiveHighlightBorderThickness),
+                BorderBrush = new SolidColorBrush(isActiveMatch ? activeBorderColor : inactiveBorderColor),
+                Background = new SolidColorBrush(isActiveMatch ? activeBackgroundColor : inactiveBackgroundColor),
+                CornerRadius = new CornerRadius(HighlightCornerRadius),
+                Cursor = Cursors.Hand,
+                SnapsToDevicePixels = true,
+                ToolTip = match.Text,
+                UseLayoutRounding = true,
+            };
+
+            matchBorder.PreviewMouseLeftButtonDown += SearchMatchBorder_PreviewMouseLeftButtonDown;
+            matchBorder.MouseLeftButtonUp += SearchMatchBorder_MouseLeftButtonUp;
+            matchBorder.Tag = i;
+
+            _ = SearchHighlightsCanvas.Children.Add(matchBorder);
+            Canvas.SetLeft(matchBorder, renderBounds.X);
+            Canvas.SetTop(matchBorder, renderBounds.Y);
+        }
+    }
+
+    private Rect GetHighlightRenderBounds(Rect bounds, bool isActiveMatch)
+    {
+        double left = Math.Max(0, bounds.X - (isActiveMatch ? ActiveHighlightBoundsPadding : InactiveHighlightBoundsPadding));
+        double top = Math.Max(0, bounds.Y - (isActiveMatch ? ActiveHighlightBoundsPadding : InactiveHighlightBoundsPadding));
+        double right = Math.Min(SearchHighlightsCanvas.ActualWidth, bounds.Right + (isActiveMatch ? ActiveHighlightBoundsPadding : InactiveHighlightBoundsPadding));
+        double bottom = Math.Min(SearchHighlightsCanvas.ActualHeight, bounds.Bottom + (isActiveMatch ? ActiveHighlightBoundsPadding : InactiveHighlightBoundsPadding));
+
+        return new Rect(left, top, Math.Max(0, right - left), Math.Max(0, bottom - top));
+    }
+
+    private void SearchMatchBorder_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not Border { Tag: int matchIndex })
+        {
+            return;
+        }
+
+        SetActiveMatchIndex(matchIndex);
+        e.Handled = true;
+    }
+
+    private void SearchMatchBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not Border { Tag: int matchIndex })
+        {
+            return;
+        }
+
+        if (matchIndex >= 0 && matchIndex < searchMatches.Count)
+        {
+            _ = CopyTextAndClose(searchMatches[matchIndex].Text);
+        }
+
+        e.Handled = true;
+    }
+
+    private static IEnumerable<ScreenTextMatch> GetSearchMatches(ScreenTextLine line, string query, bool includeApproximateCandidates)
+    {
+        List<ScreenTextMatch> exactMatches = GetExactSearchMatches(line, query).ToList();
+        foreach (ScreenTextMatch exactMatch in exactMatches)
+        {
+            yield return exactMatch;
+        }
+
+        if (!includeApproximateCandidates)
+        {
+            yield break;
+        }
+
+        foreach (ScreenTextMatch approximateMatch in GetApproximateSearchMatches(line, query))
+        {
+            if (exactMatches.Any(exactMatch => SpansOverlap(exactMatch.StartIndex, exactMatch.Length, approximateMatch.StartIndex, approximateMatch.Length)))
+            {
+                continue;
+            }
+
+            yield return approximateMatch;
+        }
+    }
+
+    private static IEnumerable<ScreenTextMatch> GetExactSearchMatches(ScreenTextLine line, string query)
+    {
+        if (line.Bounds.Width <= 0 || line.Bounds.Height <= 0 || string.IsNullOrEmpty(line.Text))
+        {
+            yield break;
+        }
+
+        bool foundDirectMatch = false;
+        int searchStartIndex = 0;
+        while (searchStartIndex < line.Text.Length)
+        {
+            int matchStartIndex = line.Text.IndexOf(query, searchStartIndex, StringComparison.CurrentCultureIgnoreCase);
+            if (matchStartIndex < 0)
+            {
+                break;
+            }
+
+            int matchLength = query.Length;
+            Rect? matchBounds = GetMatchBounds(line, matchStartIndex, matchLength);
+            if (matchBounds is not null && matchBounds.Value.Width > 0 && matchBounds.Value.Height > 0)
+            {
+                foundDirectMatch = true;
+                yield return new ScreenTextMatch
+                {
+                    Text = line.Text.Substring(matchStartIndex, matchLength),
+                    Bounds = matchBounds.Value,
+                    StartIndex = matchStartIndex,
+                    Length = matchLength,
+                    Distance = 0,
+                };
+            }
+
+            searchStartIndex = matchStartIndex + Math.Max(matchLength, 1);
+        }
+
+        if (foundDirectMatch)
+        {
+            yield break;
+        }
+
+        if (!TryBuildCompactTextMap(line.Text, out string compactText, out List<int> compactToOriginalIndex))
+        {
+            yield break;
+        }
+
+        string compactQuery = RemoveWhitespace(query);
+        if (string.IsNullOrEmpty(compactQuery))
+        {
+            yield break;
+        }
+
+        searchStartIndex = 0;
+        while (searchStartIndex < compactText.Length)
+        {
+            int compactMatchStartIndex = compactText.IndexOf(compactQuery, searchStartIndex, StringComparison.CurrentCultureIgnoreCase);
+            if (compactMatchStartIndex < 0)
+            {
+                break;
+            }
+
+            int compactMatchLength = compactQuery.Length;
+            int originalMatchStartIndex = compactToOriginalIndex[compactMatchStartIndex];
+            int originalMatchEndIndex = compactToOriginalIndex[compactMatchStartIndex + compactMatchLength - 1] + 1;
+            Rect? matchBounds = GetMatchBounds(line, originalMatchStartIndex, originalMatchEndIndex - originalMatchStartIndex);
+            if (matchBounds is not null && matchBounds.Value.Width > 0 && matchBounds.Value.Height > 0)
+            {
+                yield return new ScreenTextMatch
+                {
+                    Text = compactText.Substring(compactMatchStartIndex, compactMatchLength),
+                    Bounds = matchBounds.Value,
+                    StartIndex = originalMatchStartIndex,
+                    Length = originalMatchEndIndex - originalMatchStartIndex,
+                    Distance = 0,
+                };
+            }
+
+            searchStartIndex = compactMatchStartIndex + Math.Max(compactMatchLength, 1);
+        }
+    }
+
+    private static IEnumerable<ScreenTextMatch> GetApproximateSearchMatches(ScreenTextLine line, string query)
+    {
+        if (line.Bounds.Width <= 0 || line.Bounds.Height <= 0 || string.IsNullOrWhiteSpace(line.Text) || line.Words.Count == 0)
+        {
+            yield break;
+        }
+
+        string trimmedQuery = query.Trim();
+        int maxDistance = GetMaxApproximateDistance(trimmedQuery.Length);
+        if (maxDistance == 0)
+        {
+            yield break;
+        }
+
+        string normalizedQuery = trimmedQuery.ToUpper(CultureInfo.CurrentCulture);
+        string normalizedNoiseAwareQuery = NormalizeOcrNoiseForApproximateComparison(trimmedQuery);
+        int targetWordCount = trimmedQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        int maxWordsToCombine = Math.Min(line.Words.Count, Math.Max(1, targetWordCount + 2));
+        List<(int StartIndex, int Length, int Distance, Rect Bounds, string Text)> candidates = new();
+
+        for (int startWordIndex = 0; startWordIndex < line.Words.Count; startWordIndex++)
+        {
+            ScreenTextWord startWord = line.Words[startWordIndex];
+
+            for (int endWordIndex = startWordIndex; endWordIndex < line.Words.Count && endWordIndex < startWordIndex + maxWordsToCombine; endWordIndex++)
+            {
+                ScreenTextWord endWord = line.Words[endWordIndex];
+                int candidateStartIndex = startWord.StartIndex;
+                int candidateLength = (endWord.StartIndex + endWord.Length) - candidateStartIndex;
+                if (candidateLength <= 0 || Math.Abs(candidateLength - trimmedQuery.Length) > maxDistance + ApproximateNoiseLengthSlack)
+                {
+                    continue;
+                }
+
+                string candidateText = line.Text.Substring(candidateStartIndex, candidateLength);
+                int distance = GetApproximateSearchDistance(normalizedQuery, normalizedNoiseAwareQuery, candidateText, maxDistance);
+                if (distance > maxDistance)
+                {
+                    continue;
+                }
+
+                Rect? matchBounds = GetMatchBounds(line, candidateStartIndex, candidateLength);
+                if (matchBounds is null || matchBounds.Value.Width <= 0 || matchBounds.Value.Height <= 0)
+                {
+                    continue;
+                }
+
+                candidates.Add((candidateStartIndex, candidateLength, distance, matchBounds.Value, candidateText));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            yield break;
+        }
+
+        List<(int StartIndex, int Length, int Distance, Rect Bounds, string Text)> acceptedCandidates = new();
+        foreach (var candidate in candidates
+            .OrderBy(candidate => candidate.Distance)
+            .ThenBy(candidate => Math.Abs(candidate.Length - trimmedQuery.Length))
+            .ThenBy(candidate => candidate.StartIndex))
+        {
+            if (acceptedCandidates.Any(existing => SpansOverlap(existing.StartIndex, existing.Length, candidate.StartIndex, candidate.Length)))
+            {
+                continue;
+            }
+
+            acceptedCandidates.Add(candidate);
+        }
+
+        foreach (var candidate in acceptedCandidates.OrderBy(candidate => candidate.StartIndex))
+        {
+            yield return new ScreenTextMatch
+            {
+                Text = candidate.Text,
+                Bounds = candidate.Bounds,
+                StartIndex = candidate.StartIndex,
+                Length = candidate.Length,
+                Distance = candidate.Distance,
+            };
+        }
+    }
+
+    private static Rect? GetMatchBounds(ScreenTextLine line, int matchStartIndex, int matchLength)
+    {
+        int matchEndIndex = matchStartIndex + matchLength;
+        List<ScreenTextWord> matchedWords = line.Words
+            .Where(word => word.StartIndex < matchEndIndex && word.StartIndex + word.Length > matchStartIndex)
+            .ToList();
+
+        if (matchedWords.Count == 0)
+        {
+            return null;
+        }
+
+        Rect bounds = matchedWords[0].Bounds;
+        foreach (ScreenTextWord matchedWord in matchedWords.Skip(1))
+        {
+            bounds.Union(matchedWord.Bounds);
+        }
+
+        return bounds;
+    }
+
+    private static bool SpansOverlap(int firstStart, int firstLength, int secondStart, int secondLength)
+    {
+        int firstEnd = firstStart + firstLength;
+        int secondEnd = secondStart + secondLength;
+        return firstStart < secondEnd && secondStart < firstEnd;
+    }
+
+    private static string RemoveWhitespace(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder builder = new(input.Length);
+        foreach (char character in input)
+        {
+            if (!char.IsWhiteSpace(character))
+            {
+                builder.Append(character);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static string NormalizeOcrNoiseForApproximateComparison(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder builder = new(input.Length);
+        foreach (char character in input)
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                builder.Append(char.ToUpper(character, CultureInfo.CurrentCulture));
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static bool TryBuildCompactTextMap(string input, out string compactText, out List<int> compactToOriginalIndex)
+    {
+        compactToOriginalIndex = new List<int>(input.Length);
+        StringBuilder builder = new(input.Length);
+
+        for (int index = 0; index < input.Length; index++)
+        {
+            if (char.IsWhiteSpace(input[index]))
+            {
+                continue;
+            }
+
+            builder.Append(input[index]);
+            compactToOriginalIndex.Add(index);
+        }
+
+        compactText = builder.ToString();
+        return compactToOriginalIndex.Count > 0 && !compactText.Equals(input, StringComparison.Ordinal);
+    }
+
+    private static int GetMaxApproximateDistance(int queryLength)
+    {
+        if (queryLength < 4)
+        {
+            return 0;
+        }
+
+        if (queryLength < 7)
+        {
+            return 1;
+        }
+
+        if (queryLength < 13)
+        {
+            return 2;
+        }
+
+        return 3;
+    }
+
+    private static int GetBoundedEditDistance(string source, string target, int maxDistance)
+    {
+        if (Math.Abs(source.Length - target.Length) > maxDistance)
+        {
+            return maxDistance + 1;
+        }
+
+        if (source.Equals(target, StringComparison.Ordinal))
+        {
+            return 0;
+        }
+
+        int[] previousRow = new int[target.Length + 1];
+        int[] currentRow = new int[target.Length + 1];
+
+        for (int column = 0; column <= target.Length; column++)
+        {
+            previousRow[column] = column;
+        }
+
+        for (int row = 1; row <= source.Length; row++)
+        {
+            currentRow[0] = row;
+            int minimumInRow = currentRow[0];
+
+            for (int column = 1; column <= target.Length; column++)
+            {
+                int substitutionCost = source[row - 1] == target[column - 1] ? 0 : 1;
+                currentRow[column] = Math.Min(
+                    Math.Min(previousRow[column] + 1, currentRow[column - 1] + 1),
+                    previousRow[column - 1] + substitutionCost);
+                minimumInRow = Math.Min(minimumInRow, currentRow[column]);
+            }
+
+            if (minimumInRow > maxDistance)
+            {
+                return maxDistance + 1;
+            }
+
+            (previousRow, currentRow) = (currentRow, previousRow);
+        }
+
+        return previousRow[target.Length];
+    }
+
+    private static int GetApproximateSearchDistance(string normalizedQuery, string normalizedNoiseAwareQuery, string candidateText, int maxDistance)
+    {
+        string normalizedCandidate = candidateText.ToUpper(CultureInfo.CurrentCulture);
+        int rawDistance = GetBoundedEditDistance(normalizedQuery, normalizedCandidate, maxDistance);
+        if (rawDistance <= maxDistance)
+        {
+            return rawDistance;
+        }
+
+        if (string.IsNullOrEmpty(normalizedNoiseAwareQuery))
+        {
+            return rawDistance;
+        }
+
+        string normalizedNoiseAwareCandidate = NormalizeOcrNoiseForApproximateComparison(candidateText);
+        if (string.IsNullOrEmpty(normalizedNoiseAwareCandidate)
+            || Math.Abs(normalizedNoiseAwareCandidate.Length - normalizedNoiseAwareQuery.Length) > maxDistance)
+        {
+            return rawDistance;
+        }
+
+        return GetBoundedEditDistance(normalizedNoiseAwareQuery, normalizedNoiseAwareCandidate, maxDistance);
+    }
+
+    private bool CopyTextAndClose(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError($"Clipboard.SetText exception: {ex}");
+            return false;
+        }
+
+        WindowUtilities.CloseAllOCROverlays();
+        PowerToysTelemetry.Log.WriteEvent(new PowerOCR.Telemetry.PowerOCRCaptureEvent());
+        return true;
     }
 
     private string EnsureStartUpper(string input)

@@ -60,7 +60,7 @@ namespace Microsoft.PowerToys.Settings.UI.ViewModels
                     _languageIndex = value;
                     if (_powerOcrSettings != null && _languageIndex < possibleOcrLanguages.Count && _languageIndex >= 0)
                     {
-                        _powerOcrSettings.Properties.PreferredLanguage = possibleOcrLanguages[_languageIndex].NativeName;
+                        _powerOcrSettings.Properties.PreferredLanguage = possibleOcrLanguages[_languageIndex].LanguageTag;
                         NotifySettingsChanged();
                     }
 
@@ -186,15 +186,18 @@ namespace Microsoft.PowerToys.Settings.UI.ViewModels
 
             // get the list of all installed OCR languages. While processing them, search for the previously preferred language and also for the current ui language
             possibleOcrLanguages = OcrEngine.AvailableRecognizerLanguages.OrderBy(x => x.NativeName).ToList();
+            Language preferredLanguage = OcrLanguageHelper.ResolvePreferredLanguage(_powerOcrSettings.Properties.PreferredLanguage, possibleOcrLanguages);
+            Language systemLanguage = OcrLanguageHelper.ResolvePreferredLanguage(systemCulture.Name, possibleOcrLanguages)
+                ?? OcrLanguageHelper.ResolvePreferredLanguage(systemCulture.Parent.Name, possibleOcrLanguages);
             AvailableLanguages.Clear();
             foreach (Language language in possibleOcrLanguages)
             {
-                if (_powerOcrSettings.Properties.PreferredLanguage?.Equals(language.DisplayName, StringComparison.Ordinal) == true)
+                if (preferredLanguage is not null && language.LanguageTag.Equals(preferredLanguage.LanguageTag, StringComparison.OrdinalIgnoreCase))
                 {
                     preferredLanguageIndex = AvailableLanguages.Count;
                 }
 
-                if (systemCulture.DisplayName.Equals(language.DisplayName, StringComparison.Ordinal) || systemCulture.Parent.DisplayName.Equals(language.DisplayName, StringComparison.Ordinal))
+                if (systemLanguage is not null && language.LanguageTag.Equals(systemLanguage.LanguageTag, StringComparison.OrdinalIgnoreCase))
                 {
                     systemLanguageIndex = AvailableLanguages.Count;
                 }

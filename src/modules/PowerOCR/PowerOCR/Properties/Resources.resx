@@ -124,6 +124,12 @@
     <value>Cancel (Esc)</value>
     <comment>(Esc) indicates the keyboard shortcut</comment>
   </data>
+  <data name="NextMatch" xml:space="preserve">
+    <value>Next match (Enter)</value>
+  </data>
+  <data name="PreviousMatch" xml:space="preserve">
+    <value>Previous match (Shift+Enter)</value>
+  </data>
   <data name="ResultTextSingleLine" xml:space="preserve">
     <value>Format result as a single line</value>
   </data>
@@ -140,6 +146,15 @@
   </data>
   <data name="SelectedLang" xml:space="preserve">
     <value>Selected language</value>
+  </data>
+  <data name="SearchReady" xml:space="preserve">
+    <value>Type to search on the screen</value>
+  </data>
+  <data name="SearchScanning" xml:space="preserve">
+    <value>Analyzing screen...</value>
+  </data>
+  <data name="SearchScreen" xml:space="preserve">
+    <value>Search screen</value>
   </data>
   <data name="Settings" xml:space="preserve">
     <value>Settings</value>

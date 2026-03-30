@@ -21,13 +21,7 @@ public class PowerOCRTests : UITestBase
     [TestInitialize]
     public void TestInitialize()
     {
-        if (FindAll<NavigationViewItem>(By.AccessibilityId("TextExtractorNavItem")).Count == 0)
-        {
-            // Expand System Tools list-group if needed
-            Find<NavigationViewItem>(By.AccessibilityId("SystemToolsNavItem")).Click();
-        }
-
-        Find<NavigationViewItem>(By.AccessibilityId("TextExtractorNavItem")).Click();
+        OpenTextExtractorSettingsPage();
 
         Find<ToggleSwitch>(By.AccessibilityId("EnableTextExtractorToggleSwitch")).Toggle(true);
 
@@ -247,6 +241,34 @@ public class PowerOCRTests : UITestBase
         Thread.Sleep(1000);
     }
 
+    [TestMethod("PowerOCR.ScreenFindControlsTest")]
+    [TestCategory("PowerOCR Screen Find")]
+    public void ScreenFindControlsTest()
+    {
+        SendKeys(Key.Win, Key.Shift, Key.T);
+        Thread.Sleep(3000);
+
+        var textExtractorWindow = Find<Element>(By.AccessibilityId("TextExtractorWindow"), 10000, true);
+        Assert.IsNotNull(textExtractorWindow, "TextExtractor window should be found after hotkey activation");
+
+        var searchTextBox = Find<TextBox>(By.AccessibilityId("TextExtractorSearchTextBox"), 5000, true);
+        var searchStatusTextBlock = Find<Element>(By.AccessibilityId("TextExtractorSearchStatusTextBlock"), 5000, true);
+        var previousMatchButton = Find<Element>(By.AccessibilityId("TextExtractorPreviousMatchButton"), 5000, true);
+        var nextMatchButton = Find<Element>(By.AccessibilityId("TextExtractorNextMatchButton"), 5000, true);
+
+        Assert.IsNotNull(searchTextBox, "Screen Find search box should be available on the overlay");
+        Assert.IsNotNull(searchStatusTextBlock, "Screen Find status text should be available on the overlay");
+        Assert.IsNotNull(previousMatchButton, "Screen Find previous-match button should be available on the overlay");
+        Assert.IsNotNull(nextMatchButton, "Screen Find next-match button should be available on the overlay");
+
+        SendKeys(Key.Ctrl, Key.F);
+        Thread.Sleep(500);
+        searchTextBox.SetText("Power");
+
+        SendKeys(Key.Esc);
+        Thread.Sleep(1000);
+    }
+
     private static void ClearClipboardSafely()
     {
         var thread = new System.Threading.Thread(() =>
@@ -290,5 +312,31 @@ public class PowerOCRTests : UITestBase
                .Release()
                .Build()
                .Perform();
+    }
+
+    private void OpenTextExtractorSettingsPage()
+    {
+        var textExtractorNavItems = FindAll<NavigationViewItem>(By.AccessibilityId("TextExtractorNavItem"));
+        if (textExtractorNavItems.Count > 0)
+        {
+            textExtractorNavItems[0].Click();
+            return;
+        }
+
+        var systemToolsNavItems = FindAll<NavigationViewItem>(By.AccessibilityId("SystemToolsNavItem"));
+        if (systemToolsNavItems.Count > 0)
+        {
+            systemToolsNavItems[0].Click();
+            Thread.Sleep(500);
+        }
+
+        var textExtractorButtons = FindAll<Button>(By.Name("Text Extractor"));
+        if (textExtractorButtons.Count > 0)
+        {
+            textExtractorButtons[0].Click();
+            return;
+        }
+
+        Find<Element>(By.Name("Text Extractor")).Click();
     }
 }

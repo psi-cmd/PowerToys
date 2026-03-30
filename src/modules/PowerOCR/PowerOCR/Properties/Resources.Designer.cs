@@ -77,6 +77,24 @@ namespace PowerOCR.Properties {
                 return ResourceManager.GetString("CancelShortcut", resourceCulture);
             }
         }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Next match.
+        /// </summary>
+        public static string NextMatch {
+            get {
+                return ResourceManager.GetString("NextMatch", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Previous match.
+        /// </summary>
+        public static string PreviousMatch {
+            get {
+                return ResourceManager.GetString("PreviousMatch", resourceCulture);
+            }
+        }
         
         /// <summary>
         ///   Looks up a localized string similar to Format result as a single line.
@@ -113,7 +131,34 @@ namespace PowerOCR.Properties {
                 return ResourceManager.GetString("ResultTextTableShortcut", resourceCulture);
             }
         }
-        
+
+        /// <summary>
+        ///   Looks up a localized string similar to Type to search the frozen screen.
+        /// </summary>
+        public static string SearchReady {
+            get {
+                return ResourceManager.GetString("SearchReady", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Scanning screen text....
+        /// </summary>
+        public static string SearchScanning {
+            get {
+                return ResourceManager.GetString("SearchScanning", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Search screen.
+        /// </summary>
+        public static string SearchScreen {
+            get {
+                return ResourceManager.GetString("SearchScreen", resourceCulture);
+            }
+        }
+
         /// <summary>
         ///   Looks up a localized string similar to Selected language.
         /// </summary>

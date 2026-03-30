@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation
+// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -9,6 +9,7 @@ using System.Windows.Input;
 
 using ManagedCommon;
 using Microsoft.PowerToys.Telemetry;
+using PowerOCR.Helpers;
 
 namespace PowerOCR.Utilities;
 
@@ -22,15 +23,31 @@ public static class WindowUtilities
             return;
         }
 
-        Logger.LogInfo($"Adding Overlays for each screen");
+        Logger.LogInfo("Adding Overlays for each screen");
+        var cursorPosition = System.Windows.Forms.Cursor.Position;
+        var cursorScreen = Screen.FromPoint(cursorPosition);
+        OCROverlay? searchHostOverlay = null;
+
         foreach (Screen screen in Screen.AllScreens)
         {
             DpiScale dpiScale = screen.GetDpi();
             Logger.LogInfo($"screen {screen}, dpiScale {dpiScale.DpiScaleX}, {dpiScale.DpiScaleY}");
-            OCROverlay overlay = new(screen.Bounds, dpiScale);
+            bool isSearchHostOverlay = screen.DeviceName == cursorScreen.DeviceName;
+            OCROverlay overlay = new(screen.Bounds, dpiScale, isSearchHostOverlay);
 
             overlay.Show();
-            ActivateWindow(overlay);
+            ScreenFindCoordinator.RegisterOverlay(overlay);
+
+            if (overlay.IsSearchHostOverlay)
+            {
+                searchHostOverlay = overlay;
+            }
+        }
+
+        if (searchHostOverlay is not null)
+        {
+            ActivateWindow(searchHostOverlay);
+            searchHostOverlay.FocusSearchBox();
         }
 
         PowerToysTelemetry.Log.WriteEvent(new PowerOCR.Telemetry.PowerOCRInvokedEvent());
@@ -63,10 +80,8 @@ public static class WindowUtilities
             }
         }
 
+        ScreenFindCoordinator.ResetSession();
         GC.Collect();
-
-        // TODO: Decide when to close the process
-        // System.Windows.Application.Current.Shutdown();
     }
 
     public static void ActivateWindow(Window window)
